@@ -119,7 +119,7 @@ bool same(Sample const& a, Sample const& b) {
             && std::abs(a.vy2-b.vy2) < .05));
 }
 std::filesystem::path reportPath(char const* suffix) {
-    return Mod::get()->getSaveDir() / ("level-" + std::to_string(s.owner->m_level->m_levelID.value()) + suffix);
+    return (Mod::get()->getSaveDir() / ("level-" + std::to_string(s.owner->m_level->m_levelID.value()) + suffix)).toStdPath().unwrap();
 }
 void saveRecording() {
     std::ofstream f(reportPath("-recording.csv"), std::ios::trunc);
@@ -665,7 +665,7 @@ public:
     void startAnalysis() {
         s.recording=false;s.freeze=false;s.stage=Stage::Baseline;s.status="Checking original replay";
         s.analyzed=false;s.windows.clear();s.click=0;s.search.reset();s.plan=s.saved;
-        replayDiagnostic.close();replayDiagnostic.open(std::filesystem::path(Mod::get()->getSaveDir()/"replay-diagnostics.csv"),std::ios::trunc);
+        replayDiagnostic.close();replayDiagnostic.open((Mod::get()->getSaveDir()/"replay-diagnostics.csv").toStdPath().unwrap(),std::ios::trunc);
         replayDiagnostic<<"event,physics_tick,native_frame,input_cursor,down,channel,x,y,dual,two_player\n";
         s.learning=s.savedTrace.empty();s.learningTrace.clear();
         if(s.learning) s.finishTick=std::min(MaxTicks-480,std::max(s.macro.finishTick,s.saved.back().tick+240*120));
@@ -675,7 +675,7 @@ public:
     void startPlayback() {
         s.ending=false;showcase::menuAudio.stop();
         s.recording=false;s.freeze=false;s.learning=false;s.stage=Stage::Playback;
-        replayDiagnostic.close();replayDiagnostic.open(std::filesystem::path(Mod::get()->getSaveDir()/"replay-diagnostics.csv"),std::ios::trunc);
+        replayDiagnostic.close();replayDiagnostic.open((Mod::get()->getSaveDir()/"replay-diagnostics.csv").toStdPath().unwrap(),std::ios::trunc);
         replayDiagnostic<<"event,physics_tick,native_frame,input_cursor,down,channel,x,y,dual,two_player\n";
         s.status="Macro playback";s.plan=s.saved;s.playbackCounts={};
         if(s.savedTrace.empty())s.finishTick=std::min(MaxTicks-480,std::max(s.macro.finishTick,s.saved.back().tick+240*120));
@@ -814,7 +814,7 @@ class FrameMeterTools : public Popup {
             if(!result.isOk()){self->alert("The file dialog could not complete. Check permissions and try again.");return;}
             auto selected=result.unwrap();if(!selected)return;
             try {
-                auto m=meter::readMacro(std::filesystem::path(*selected));
+                auto m=meter::readMacro(selected->toStdPath().unwrap());
                 if(m.requiresLevelBinding){
                     if(!self->m_owner){self->alert("This format has no level identity. Open the intended level and import it there.");return;}
                     auto level=s.owner->m_level;
@@ -841,7 +841,7 @@ class FrameMeterTools : public Popup {
         async::spawn(file::pick(file::PickMode::SaveFile,{.defaultPath=Mod::get()->getSaveDir()/(meter::exportStem(macro->levelName)+".gdr2"),.filters={{"GDR2",{"*.gdr2"}},{"GDR1 MessagePack",{"*.gdr"}},{"GDR1 JSON",{"*.gdr.json"}},{"Plaintext (inputs only)",{"*.txt"}}}}),[self=Ref<FrameMeterTools>(this),macro=std::move(*macro)](file::PickResult result){
             if(!self->dialogContext())return;
             if(!result.isOk()){self->alert("The file dialog could not complete. Check permissions and try again.");return;}
-            auto picked=result.unwrap();if(!picked)return;std::optional<std::filesystem::path> path{std::filesystem::path(*picked)};
+            auto picked=result.unwrap();if(!picked)return;std::optional<std::filesystem::path> path{picked->toStdPath().unwrap()};
             try {
                 if(path->extension().empty()){
 #if defined(__ANDROID__)
@@ -863,7 +863,7 @@ class FrameMeterTools : public Popup {
         async::spawn(file::pick(file::PickMode::OpenFile,{.filters={{"FFmpeg executable",{"*.exe"}}}}),[self=Ref<FrameMeterTools>(this)](file::PickResult result){
             if(!self->dialogContext())return;
             if(!result.isOk()){self->alert("The file dialog could not complete. Check permissions and try again.");return;}
-            if(auto path=result.unwrap()){Mod::get()->setSavedValue<std::string>("ffmpeg-path",std::filesystem::path(*path).string());self->alert("Encoder selected. Use Create Video after analyzing a macro.");}
+            if(auto path=result.unwrap()){Mod::get()->setSavedValue<std::string>("ffmpeg-path",path->toStdPath().unwrap().string());self->alert("Encoder selected. Use Create Video after analyzing a macro.");}
         });
     }
     void createVideo(CCObject*) {
@@ -874,14 +874,14 @@ class FrameMeterTools : public Popup {
         async::spawn(file::pick(file::PickMode::SaveFile,{.defaultPath=Mod::get()->getSaveDir()/(meter::exportStem(s.macro.levelName)+".mp4"),.filters={{"MP4 with game audio",{"*.mp4"}}}}),[self=Ref<FrameMeterTools>(this),ffmpeg](file::PickResult result){
             if(!self->getParent() || !self->usable())return;
             if(!result.isOk()){self->alert("The file dialog could not complete. Check permissions and try again.");return;}
-            auto picked=result.unwrap();if(!picked)return;std::optional<std::filesystem::path> path{std::filesystem::path(*picked)};
+            auto picked=result.unwrap();if(!picked)return;std::optional<std::filesystem::path> path{picked->toStdPath().unwrap()};
             try {
                 if(path->extension().empty()){*path+=".mp4";if(std::filesystem::exists(*path))throw std::runtime_error("That MP4 exists. Select it explicitly to confirm replacement.");}
                 auto extension=path->extension().string();std::transform(extension.begin(),extension.end(),extension.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
                 if(extension!=".mp4")throw std::runtime_error("Choose an .mp4 filename.");
                 HWND window=GetActiveWindow();DWORD pid=0;GetWindowThreadProcessId(window,&pid);
                 if(pid!=GetCurrentProcessId())throw std::runtime_error("Focus the Geometry Dash window and try again.");
-                std::filesystem::path work=Mod::get()->getSaveDir()/("video-work-"+std::to_string(GetTickCount64()));
+                std::filesystem::path work=(Mod::get()->getSaveDir()/("video-work-"+std::to_string(GetTickCount64()))).toStdPath().unwrap();
                 self->resumeWith([window,ffmpeg,output=*path,work](auto p){
                     s.freeze=true;s.recording=false;
                     try {

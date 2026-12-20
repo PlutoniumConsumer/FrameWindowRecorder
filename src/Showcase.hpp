@@ -42,7 +42,7 @@ public:
 inline MenuAudio menuAudio;
 inline void ding(meter::Window const*){
     if(!enabled("window-sounds"))return;
-    auto path=std::filesystem::path(Mod::get()->getResourcesDir()/"window-ding.wav").string();
+    auto path=(Mod::get()->getResourcesDir()/"window-ding.wav").string();
     FMODAudioEngine::sharedEngine()->playEffect(path,1.f,0.f,
         static_cast<float>(Mod::get()->getSettingValue<double>("ding-volume")));
 }

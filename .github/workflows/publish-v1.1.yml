@@ -1,0 +1,84 @@
+name: Publish Frame Window Recorder v1.1 releases
+on:
+  push:
+    branches: [release/publish-v1.1]
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: publish-frame-window-recorder-v1.1
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download the two verified combined packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pair in '50664500596 be921eeb9bea28e30b999dbd56fc88479f916ea1 modern' '50664491838 0a698198163f92eb36fe7773b2f5be87196dc3f6 legacy'; do
+            read -r run sha folder <<< "$pair"
+            test "$(gh api "repos/$GH_REPO/actions/runs/$run" --jq .head_sha)" = "$sha"
+            test "$(gh api "repos/$GH_REPO/actions/runs/$run" --jq .conclusion)" = success
+            gh run download "$run" --repo "$GH_REPO" --name frame-window-recorder-Windows-Android --dir "$folder"
+          done
+      - name: Split and validate platform packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path, PurePosixPath
+          from zipfile import ZipFile
+          import json, copy
+
+          output = Path("release-assets")
+          output.mkdir()
+          for folder, label in [("modern", ""), ("legacy", "-Legacy")]:
+              packages = list(Path(folder).rglob("*.geode"))
+              assert len(packages) == 1, packages
+              with ZipFile(packages[0]) as source:
+                  assert source.testzip() is None
+                  names = source.namelist()
+                  assert len(names) == len(set(names))
+                  assert "mod.json" in names
+                  manifest = json.loads(source.read("mod.json"))
+                  assert manifest["version"].lstrip("v") in {"1.1", "1.1.0"}, manifest["version"]
+                  root = [n for n in names if PurePosixPath(n).parent == PurePosixPath(".")]
+                  win = [n for n in root if n.lower().endswith(".dll")]
+                  android = [n for n in root if n.lower().endswith(".so")]
+                  assert len(win) == 1 and len(android) == 2, (win, android)
+                  assert source.read(win[0])[:2] == b"MZ"
+                  elf_headers = [source.read(n)[:5] for n in android]
+                  assert sorted(elf_headers) == [b"\x7fELF\x01", b"\x7fELF\x02"], elf_headers
+                  for platform, exclude in [("PC", android), ("Android", win)]:
+                      path = output / f"Frame-Window-Recorder-v1.1{label}-{platform}.geode"
+                      with ZipFile(path, "w") as target:
+                          for info in source.infolist():
+                              if info.filename not in exclude:
+                                  target.writestr(copy.copy(info), source.read(info.filename))
+                      with ZipFile(path) as target:
+                          assert target.testzip() is None
+                          assert set(target.namelist()) == set(names) - set(exclude)
+                          for n in target.namelist():
+                              assert target.read(n) == source.read(n), n
+                      print(f"Verified {path}: {path.stat().st_size} bytes")
+          PY
+      - name: Publish four separate GitHub releases
+        shell: bash
+        run: |
+          set -euo pipefail
+          publish() {
+            local tag="$1" title="$2" sha="$3" asset="$4" notes="$5" latest="$6"
+            if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+              echo "Release already exists: $tag; refusing to overwrite it." >&2
+              exit 1
+            fi
+            gh release create "$tag" "$asset" --repo "$GH_REPO" --target "$sha" --title "$title" --notes "$notes" --latest="$latest"
+          }
+          publish v1.1-legacy-pc "v1.1 Legacy PC" 0a698198163f92eb36fe7773b2f5be87196dc3f6 release-assets/Frame-Window-Recorder-v1.1-Legacy-PC.geode "Windows 64-bit build for Geometry Dash 2.2081." false
+          publish v1.1-android-legacy "v1.1 Android Legacy" 0a698198163f92eb36fe7773b2f5be87196dc3f6 release-assets/Frame-Window-Recorder-v1.1-Legacy-Android.geode "Android 32-bit and 64-bit build for Geometry Dash 2.2081. Frame window analysis is supported; video recording is disabled on Android." false
+          publish v1.1-android "v1.1 Android" be921eeb9bea28e30b999dbd56fc88479f916ea1 release-assets/Frame-Window-Recorder-v1.1-Android.geode "Android 32-bit and 64-bit build for Geometry Dash 2.2091. Frame window analysis is supported; video recording is disabled on Android." false
+          publish v1.1-pc "v1.1 PC" be921eeb9bea28e30b999dbd56fc88479f916ea1 release-assets/Frame-Window-Recorder-v1.1-PC.geode "Windows 64-bit build for Geometry Dash 2.2091." true
