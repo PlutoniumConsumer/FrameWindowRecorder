@@ -16,6 +16,7 @@ int main(){
     check(m.inputs[0].player1&&!m.inputs[1].player1&&!m.inputs[2].down,"Player/press bits");
     auto encoded=meter::encodeGdr2(m);auto again=meter::decodeMacro(encoded);
     check(same(again.inputs,m.inputs)&&again.finishTick==m.finishTick,"GDR2 round trip");
+    check(again.document["gameVersion"].get<double>()==meter::targetGameVersion,"GDR2 target game version");
     auto commands=m;
     commands.inputs={{1,false,true},{2,true,true},{3,true,true},{4,false,true},{4,false,true},{5,false,false}};
     auto preserved=meter::decodeMacro(meter::encodeGdr2(commands));
@@ -53,3 +54,4 @@ int main(){
     doc["events"][0].erase("x");doc["events"][0]["down"]=1;rejects([&]{meter::decodeMhrJson(doc);});
     std::cout<<"GDR2, legacy adapters, truncation and unsupported feature tests passed\n";
 }
+

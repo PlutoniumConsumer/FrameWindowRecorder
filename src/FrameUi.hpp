@@ -1,5 +1,6 @@
 #pragma once
 #include <Geode/Geode.hpp>
+#include <asp/fs/std.hpp>
 #include "UiLayout.hpp"
 #include <cmath>
 namespace fwrui {
@@ -12,7 +13,7 @@ inline void box(CCDrawNode* n,float x,float y,float w,float h,ccColor4F fill,flo
 inline CCNode* stopwatch(float size=32.f) {
     auto root=CCNode::create();
     root->setContentSize({size,size});
-    auto path=(Mod::get()->getResourcesDir()/"recorder-icon.png").string();
+    auto path=std::filesystem::path(Mod::get()->getResourcesDir()/"recorder-icon.png").string();
     if(auto artwork=CCSprite::create(path.c_str())) {
         auto bounds=artwork->getContentSize();
         artwork->setScale(size/std::max(bounds.width,bounds.height));
@@ -46,4 +47,5 @@ inline float settingsDiameter(CCNode* parent) {
     return 32.f;
 }
 }
+
 
