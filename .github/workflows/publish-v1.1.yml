@@ -32,7 +32,7 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path, PurePosixPath
           from zipfile import ZipFile
-          import json
+          import json, copy
 
           output = Path("release-assets")
           output.mkdir()
@@ -58,7 +58,7 @@ jobs:
                       with ZipFile(path, "w") as target:
                           for info in source.infolist():
                               if info.filename not in exclude:
-                                  target.writestr(info, source.read(info.filename))
+                                  target.writestr(copy.copy(info), source.read(info.filename))
                       with ZipFile(path) as target:
                           assert target.testzip() is None
                           assert set(target.namelist()) == set(names) - set(exclude)
