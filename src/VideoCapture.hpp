@@ -1,4 +1,6 @@
 #pragma once
+#include "PlatformFeatures.hpp"
+#if FWR_HAS_VIDEO
 #include <atomic>
 #include <filesystem>
 #include <mutex>
@@ -27,3 +29,16 @@ private:
     void run(HWND,std::filesystem::path,std::filesystem::path,std::filesystem::path);
 };
 }
+#else
+#include <string>
+namespace meter {
+// No capture implementation, no start() entry point and no native handles.
+class VideoCapture {
+public:
+    enum class State { Idle, Starting, Capturing, Finalizing, Done, Error };
+    void stop() noexcept {}
+    constexpr State state() const noexcept { return State::Idle; }
+    std::string message() const { return {}; }
+};
+}
+#endif

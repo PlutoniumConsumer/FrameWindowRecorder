@@ -11,3 +11,5 @@ Version 1.2 additionally vendors nlohmann/json v3.12.0 (MIT) for standards-compl
 
 
 The input-position rings are independently drawn geometry. resources/window-ding.wav is an original synthesized two-tone sound, generated mathematically for this project and covered by the project MIT license. menuLoop.mp3 is loaded from the user's existing game installation; it is not redistributed.
+
+This port excludes the additional reference-mod ring texture and category sounds from alpha.4. It retains the independent original geometry marker and synthesized ding.

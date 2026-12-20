@@ -8,7 +8,7 @@ int main(int argc,char** argv){
     auto out=meter::encodeGdr2(m);auto upstream=gdr::Replay<>::importData(out);
     if(upstream.isErr()){std::cerr<<upstream.unwrapErr();return 1;}
     auto const& u=upstream.unwrap();
-    if(u.inputs.size()!=m.inputs.size()||u.framerate!=240||u.levelInfo.id!=123||u.gameVersion!=22081)return 2;
+    if(u.inputs.size()!=m.inputs.size()||u.framerate!=240||u.levelInfo.id!=123||u.gameVersion!=meter::targetGameCode)return 2;
     for(std::size_t i=0;i<m.inputs.size();++i)if(u.inputs[i].frame!=m.inputs[i].tick||u.inputs[i].down!=m.inputs[i].down||u.inputs[i].player2==m.inputs[i].player1)return 3;
     gdr::Replay<> r("Reference",1);r.levelInfo=gdr::Level("Interop",123);r.duration=1337/240.f;r.gameVersion=22081;
     for(auto const& e:m.inputs)r.inputs.emplace_back(e.tick,1,!e.player1,e.down);
@@ -28,3 +28,4 @@ int main(int argc,char** argv){
         std::cout<<"Actual macro: "<<local.levelName<<", "<<local.inputs.size()<<" commands preserved exactly on import and export\n";
     }
 }
+

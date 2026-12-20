@@ -57,7 +57,7 @@ inline std::vector<std::uint8_t> encodeGdr2(Macro const& m){
     wire::Writer w;w.integer(2);w.string("");
     auto const& d=m.document;w.string(d.is_object()?d.value("author",std::string{}):"");
     w.string(d.is_object()?d.value("description",std::string("Frame Window Recorder recording")):"Frame Window Recorder recording");
-    w.real(float(m.finishTick/240.));w.integer(22081);w.real(240.);w.integer(0);w.integer(0);w.integer(0);w.integer(0);
+    w.real(float(m.finishTick/240.));w.integer(targetGameCode);w.real(240.);w.integer(0);w.integer(0);w.integer(0);w.integer(0);
     // Exporter identity describes this normalized input-only file, not the source bot.
     w.string("Frame Window Recorder");w.integer(1);w.integer(m.levelId);w.string(m.levelName);
     w.integer(0);w.integer(0);w.integer(m.inputs.size());
@@ -95,3 +95,4 @@ inline Macro decodeMhrJson(nlohmann::json const& doc){
     m.finishTick=m.inputs.empty()?0:m.inputs.back().tick;validateMacro(m);return m;
 }
 }
+

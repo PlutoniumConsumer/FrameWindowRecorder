@@ -10,6 +10,7 @@ int main(){
     check(m.inputs.size()==4 && m.inputs[0].player1 && !m.inputs[1].player1,"Read canonical btn/2p keys correctly");
     auto bytes=meter::encodeMacro(m);auto encoded=nlohmann::json::from_msgpack(bytes);
     check(encoded["inputs"]==fixture["inputs"] && encoded["bot"]["name"]=="FixtureBot","Preserve supported imported events and metadata");
+    check(encoded["gameVersion"].get<double>()==meter::targetGameVersion,"GDR1 target game version");
     auto m2=meter::decodeMacro(bytes);check(m2.levelId==123 && m2.finishTick==240,"Binary round trip");
     auto text=meter::encodeMacro(m,true);check(meter::decodeMacro(text).inputs.size()==4,"JSON GDR accepted");
     auto bad=fixture;bad["framerate"]=120;
@@ -34,3 +35,4 @@ int main(){
     m.inputs[2].tick=2;rejects([&]{meter::encodeMacro(m);},"Sub-tick/unordered transitions rejected");
     std::cout<<"GDR compatibility and rejection tests passed\n";
 }
+
