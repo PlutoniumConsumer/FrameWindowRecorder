@@ -20,7 +20,7 @@ public:
     void volume(float gain){if(channel)channel->setVolume(gain*FMODAudioEngine::sharedEngine()->m_musicVolume);}
     void start(){
         stop();if(!enabled("menu-music"))return;
-        std::filesystem::path path=CCFileUtils::sharedFileUtils()->fullPathForFilename("menuLoop.mp3",false);
+        auto path=std::filesystem::u8path(CCFileUtils::sharedFileUtils()->fullPathForFilename("menuLoop.mp3",false).c_str());
         std::error_code error;
         // Read the user's installed track; never package Geometry Dash's music.
 #if FWR_HAS_VIDEO
