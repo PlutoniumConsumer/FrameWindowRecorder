@@ -1,0 +1,41 @@
+name: Build Frame Window Recorder
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, "development/v1.1-2.2091-android"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: Win64
+            os: windows-latest
+          - target: Android32
+            os: ubuntu-latest
+          - target: Android64
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build platform package with manifest SDK
+        uses: geode-sdk/build-geode-mod@main
+        with:
+          sdk: given
+          target: ${{ matrix.target }}
+          combine: true
+          use-lto: false
+  package:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: geode-sdk/build-geode-mod/combine@main
+        id: combine
+      - uses: actions/upload-artifact@v7
+        with:
+          name: frame-window-recorder-Windows-Android
+          path: ${{ steps.combine.outputs.build-output }}/*.geode
+          if-no-files-found: error
+

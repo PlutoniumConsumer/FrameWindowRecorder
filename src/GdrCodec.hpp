@@ -1,5 +1,6 @@
 #pragma once
 #include "Analysis.hpp"
+#include "GameVersion.hpp"
 #include "../vendor/json.hpp"
 #include <cmath>
 #include <fstream>
@@ -104,10 +105,10 @@ inline std::vector<std::uint8_t> encodeMacro(Macro const& m,bool text=false) {
     if(m.requiresLevelBinding) throw std::runtime_error("Attach this macro to a level before exporting GDR.");
     auto doc=m.document.is_object()?m.document:nlohmann::json::object();
     doc["version"]=1.; doc["framerate"]=240.; doc["duration"]=m.finishTick/240.;
-    doc["gameVersion"]=2.2081; doc["level"]={{"id",m.levelId},{"name",m.levelName}};
+    doc["gameVersion"]=targetGameVersion; doc["level"]={{"id",m.levelId},{"name",m.levelName}};
     if(!doc.contains("author")) doc["author"]="";
     if(!doc.contains("description")) doc["description"]="Frame Window Recorder recording";
-    if(!doc.contains("bot")) doc["bot"]={{"name","Frame Window Recorder"},{"version","1.0.0"}};
+    if(!doc.contains("bot")) doc["bot"]={{"name","Frame Window Recorder"},{"version","1.1.0"}};
     doc["seed"]=0; doc["coins"]=0; doc["ldm"]=false;
     doc["inputs"]=nlohmann::json::array();
     for(auto const& e:m.inputs) doc["inputs"].push_back({{"frame",e.tick},{"btn",1},{"2p",!e.player1},{"down",e.down}});
@@ -129,3 +130,4 @@ inline void writeMacro(std::filesystem::path const& path,Macro const& m) {
     if(!f.write(reinterpret_cast<char const*>(b.data()),static_cast<std::streamsize>(b.size()))) throw std::runtime_error("Could not write macro.");
 }
 }
+

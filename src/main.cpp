@@ -1,4 +1,5 @@
 #include <Geode/Geode.hpp>
+#include <asp/fs/std.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
@@ -15,11 +16,18 @@
 #include "Analysis.hpp"
 #include "ReplayLifecycle.hpp"
 #include "PhysicsClock.hpp"
+#include "ReplayWatchdog.hpp"
+#include "InputDelivery.hpp"
+#include "AnalysisSpeed.hpp"
 #include "GdrCodec.hpp"
 #include "VideoCapture.hpp"
 #include "FrameUi.hpp"
 #include "Showcase.hpp"
+#include "PlatformFeatures.hpp"
+#include "ExportNames.hpp"
+#if FWR_HAS_VIDEO
 #include "EncoderDiscovery.hpp"
+#endif
 #include <Geode/ui/GeodeUI.hpp>
 #include <chrono>
 using namespace geode::prelude;
@@ -43,6 +51,8 @@ void service();
 void showReplayResults(PlayLayer* owner);
 enum class Stage { Idle, Record, Baseline, Search, Confirm, Playback, Finished, Aborted };
 meter::VideoCapture video;
+std::ofstream replayDiagnostic;
+meter::AnalysisSpeed analysisSpeed;
 struct Session {
     PlayLayer* owner = nullptr;
     Stage stage = Stage::Idle;
@@ -64,6 +74,9 @@ struct Session {
     std::optional<std::uint32_t> endGateTick;
     meter::ReplayLifecycle lifecycle;
     meter::PhysicsClock clock;
+    meter::ReplayWatchdog watchdog;
+    bool abortPresented=false;
+    std::uint64_t trialEpoch=0;
     std::optional<meter::WindowSearch> search;
     std::vector<meter::Input> attempt, saved, plan;
     std::vector<Sample> trace, savedTrace;
@@ -73,10 +86,16 @@ struct Session {
     std::string reason;
     bool replaying() const { return stage == Stage::Baseline || stage == Stage::Search || stage == Stage::Confirm || stage==Stage::Playback; }
 } s;
+void updateAnalysisSpeed(bool searching){
+    auto scheduler=CCDirector::sharedDirector()->getScheduler();
+    auto factor=static_cast<float>(Mod::get()->getSettingValue<double>("analysis-speed"));
+    analysisSpeed.update(scheduler->getTimeScale(),searching,factor,[scheduler](float value){scheduler->setTimeScale(value);});
+}
 bool owns(GJBaseGameLayer* layer) { return static_cast<GJBaseGameLayer*>(s.owner)==layer; }
 
 void invalid(std::string const& why) {
     log::warn("Frame Window Recorder: {}",why);
+    updateAnalysisSpeed(false);
     s.valid = false;
     s.reason = why;
     s.status = why;
@@ -123,6 +142,13 @@ void saveResults() {
     }
     if (!f) log::warn("Frame Meter: could not export timing-window report");
 }
+std::uint32_t inputFrame(PlayLayer* p){return static_cast<std::uint32_t>(p->m_gameState.m_currentProgress/2);}
+void logReplayEvent(PlayLayer* p,char const* event,int down=-1,int channel=-1){
+    if(!replayDiagnostic || s.stage==Stage::Search)return;
+    replayDiagnostic<<event<<','<<s.clock.tick()<<','<<inputFrame(p)<<','<<s.cursor<<','<<down<<','<<channel<<','
+        <<p->m_player1->getPositionX()<<','<<p->m_player1->getPositionY()<<','<<p->m_gameState.m_isDualMode<<','<<p->m_levelSettings->m_twoPlayerMode<<'\n';
+    replayDiagnostic.flush();
+}
 void beforeTick(PlayLayer* p, float, bool half) {
     if(!s.recording && !s.replaying()) return;
     if (s.owner != p || s.lifecycle.resetting() || s.intro || s.freeze || s.outcome || !p->m_started
@@ -158,7 +184,7 @@ void beforeTick(PlayLayer* p, float, bool half) {
     if (s.stage==Stage::Search) {
         auto tick=s.saved[s.presses[s.click]].tick;
         auto moved=static_cast<std::uint32_t>(static_cast<int>(tick)+s.offset);
-        compare=a.tick<std::min(tick,moved);
+        compare=inputFrame(p)<std::min(tick,moved);
     }
     if (compare && (index>=s.savedTrace.size() || !same(a,s.savedTrace[index]))) {
         invalid("Replay diverged - no result"); return;
@@ -169,22 +195,37 @@ void beforeTick(PlayLayer* p, float, bool half) {
         if (std::abs(elapsed-expected)>.0001) { invalid("Replay clock is not 240 TPS"); return; }
     }
     if (a.tick>s.finishTick+480) { s.reason="Replay timed out at tick "+std::to_string(a.tick);s.outcome=false; return; }
-    if (s.cursor<s.plan.size() && s.plan[s.cursor].tick<a.tick) {
-        invalid("Replay missed an input tick"); return;
-    }
-    while (s.cursor<s.plan.size() && s.plan[s.cursor].tick==a.tick) {
+
+}
+void deliverReplayInputs(PlayLayer* p) {
+    if(!owns(p) || !s.replaying() || s.lifecycle.resetting() || s.intro || s.freeze || s.outcome || !p->m_started || p->m_isPaused)return;
+    auto frame=inputFrame(p);
+    while (s.cursor<s.plan.size() && s.plan[s.cursor].tick<=frame) {
         auto inputIndex=s.cursor;
         auto const& e=s.plan[s.cursor++];
+        if(e.tick<frame && s.stage==Stage::Search){invalid("Candidate missed its native input frame - no window result");return;}
+        logReplayEvent(p,"input",e.down,e.player1?1:2);
+        bool flip=GameManager::get()->getGameVariable("0010");
+        auto targets=meter::replayTargets(p->m_levelSettings->m_twoPlayerMode,p->m_gameState.m_isDualMode,e.player1,flip);
         if(s.stage==Stage::Playback && e.down) {
             auto it=std::find(s.presses.begin(),s.presses.end(),inputIndex);
             auto n=static_cast<std::size_t>(it-s.presses.begin());
             ++s.playbackCounts[n<s.windows.size()?s.windows[n].row():8];
-            showcase::marker(p,e.player1,n<s.windows.size()?&s.windows[n]:nullptr);
-            if(n<s.windows.size())showcase::ding();
+            if(targets&1u)showcase::marker(p,true,n<s.windows.size()?&s.windows[n]:nullptr);
+            if(targets&2u)showcase::marker(p,false,n<s.windows.size()?&s.windows[n]:nullptr);
+            if(n<s.windows.size())showcase::ding(&s.windows[n]);
         }
-        s.inject=true; p->handleButton(e.down,1,e.player1); s.inject=false;
+
+        PlayerObject* players[]={p->m_player1,p->m_player2};
+        for(unsigned i=0;i<2;++i)if((targets&(1u<<i)) && players[i]){
+            if(e.down)players[i]->pushButton(PlayerButton::Jump);
+            else players[i]->releaseButton(PlayerButton::Jump);
+        }
+        p->m_effectManager->playerButton(e.down,flip?!e.player1:e.player1);
+        if(e.down){++p->m_clicks;p->m_jumping=true;}
     }
 }
+
 }
 
 class $modify(OpenWindowBase, GJBaseGameLayer) {
@@ -206,6 +247,10 @@ class $modify(OpenWindowBase, GJBaseGameLayer) {
         GJBaseGameLayer::processCommands(dt,half,last);
         if(tracked && !half && owns(this) && !s.lifecycle.resetting() && !s.freeze)s.clock.advance();
     }
+    void processQueuedButtons(float dt,bool clearQueue) {
+        GJBaseGameLayer::processQueuedButtons(dt,clearQueue);
+        if(owns(this))deliverReplayInputs(s.owner);
+    }
     void handleButton(bool down, int button, bool player1) {
         if (owns(this) && !s.inject) {
             if (s.replaying() || s.freeze || s.intro) return;
@@ -213,7 +258,7 @@ class $modify(OpenWindowBase, GJBaseGameLayer) {
                 && !s.owner->m_isPaused && !s.owner->m_player1->m_isDead) {
                 int player=player1 ? 0 : 1;
                 if (s.held[player]!=down) {
-                    auto tick=s.clock.tick();
+                    auto tick=inputFrame(s.owner);
                     for (auto it=s.attempt.rbegin(); it!=s.attempt.rend(); ++it) {
                         if (it->player1==player1) {
                             if (it->tick==tick) invalid("Sub-tick transition: recording invalid");
@@ -242,11 +287,12 @@ public:
         CCDrawNode* progressBar=nullptr;
         CCDrawNode* hudPanel=nullptr;
     };
-    bool init(GJGameLevel* level, bool replay, bool dontCreate) {
+    bool init(GJGameLevel* level, bool dontCreate) {
+        updateAnalysisSpeed(false);
         s=Session{}; s.owner=this;
         s.hudEnabled=Mod::get()->getSettingValue<bool>("show-hud");
         s.introEnabled=Mod::get()->getSettingValue<bool>("show-intro");
-        if (!PlayLayer::init(level,replay,dontCreate)) { s.owner=nullptr; return false; }
+        if (!PlayLayer::init(level,dontCreate)) { s.owner=nullptr; return false; }
         auto parent=m_uiLayer ? static_cast<CCNode*>(m_uiLayer) : this;
         auto panel=CCDrawNode::create();parent->addChild(panel,999);m_fields->hudPanel=panel;
         for (std::size_t i=0; i<Rows.size(); ++i) {
@@ -264,6 +310,7 @@ public:
         menu->addChild(button); parent->addChild(menu,1001);
         m_fields->controls=menu; m_fields->controlLabel=text;
         button->setPosition({CCDirector::sharedDirector()->getWinSize().width-35.f,20.f});
+        schedule(schedule_selector(OpenFrameMeterLayer::pollHealth),.25f);
         refreshHud(); return true;
     }
     void refreshHud() {
@@ -321,7 +368,9 @@ public:
         if(!testing && s.audioPaused && !s.intro && !s.videoStarting){FMODAudioEngine::sharedEngine()->resumeAllAudio();s.audioPaused=false;}
         if(testing){
             auto text=s.stage==Stage::Baseline?std::string("Checking original replay"):s.stage==Stage::Confirm?std::string("Confirming results"):"Click "+std::to_string(s.click+1)+" / "+std::to_string(s.presses.size())+"   offset "+std::to_string(s.offset)+"f";
-            m_fields->progressText->setString(text.c_str());
+            if(s.stage==Stage::Search)text+=fmt::format("   {:g}x",Mod::get()->getSettingValue<double>("analysis-speed"));
+            text+="   tick "+std::to_string(s.clock.tick());
+            m_fields->progressText->setString(text.c_str());m_fields->progressText->limitLabelWidth(size.width*.88f,.55f,.25f);
             float progress=s.stage==Stage::Baseline?0.f:s.stage==Stage::Confirm?1.f:static_cast<float>(s.click)/std::max<std::size_t>(1,s.presses.size());
             auto bar=m_fields->progressBar;bar->clear();float w=size.width*.65f,x=(size.width-w)/2,y=size.height*.40f;
             fwrui::box(bar,x,y,w,7,{.13f,.17f,.27f,1});fwrui::box(bar,x,y,w*progress,7,fwrui::rgba(fwrui::Cyan));
@@ -341,7 +390,7 @@ public:
             label->setAnchorPoint({0,1}); label->setPosition({x,y}); label->setColor(color);
             label->limitLabelWidth(width,scale,.12f); card->addChild(label);
         };
-        std::string name=m_level->m_levelName;
+        std::string name=m_level->m_levelName.c_str();
         add(name,16,size.height*.74f,.8f,{255,255,255},size.width*.48f);
         add("FRAME WINDOW\nCOUNTER",16,size.height*.43f,.58f,{255,255,255},size.width*.45f);
         add("VANILLA 240 FPS",size.width*.55f,size.height-15,.42f,{243,128,247},size.width*.43f);
@@ -398,7 +447,7 @@ public:
         refreshHud();
     }
     void restartTrial() {
-        s.freeze=false;s.completed=false;s.valid=true;
+        s.freeze=false;s.completed=false;s.valid=true;s.watchdog.reset();s.abortPresented=false;++s.trialEpoch;
         s.internalReset=true;resetLevel();
         // Arm input dispatch before resuming the pause screen. Don't wait for a
         // delayed native start action or a second user click to start physics.
@@ -418,6 +467,7 @@ public:
             }
             s.windows.push_back(s.search->result()); s.search.reset(); ++s.click;
         }
+        updateAnalysisSpeed(false);
         s.stage=Stage::Confirm; s.status="Confirming original replay"; s.plan=s.saved; restartTrial();
     }
     void consumeOutcome() {
@@ -447,6 +497,7 @@ public:
         refreshHud();
     }
     void openFinishedControls() {
+        updateAnalysisSpeed(false);
         m_hasCompletedLevel=false;
         if(s.audioPaused){FMODAudioEngine::sharedEngine()->resumeAllAudio();s.audioPaused=false;}
         showReplayResults(this);
@@ -472,6 +523,7 @@ public:
                 else if(s.stage!=Stage::Search && s.stage!=Stage::Playback) complete=complete && std::abs(static_cast<long long>(tick)-s.finishTick)<=1;
                 s.outcome=complete;
             }
+            queueOutcome();
             return; // Analysis replays must never award completion.
         }
         if(s.recording && !s.completed) {
@@ -481,7 +533,7 @@ public:
                 s.presses.clear(); s.windows.clear();
                 for(std::size_t i=0;i<s.saved.size();++i) if(s.saved[i].down) s.presses.push_back(i);
                 saveRecording();
-                s.macro={static_cast<std::uint32_t>(m_level->m_levelID.value()),s.finishTick,std::string(m_level->m_levelName),s.saved,{}};
+                s.macro={static_cast<std::uint32_t>(m_level->m_levelID.value()),s.finishTick,std::string(m_level->m_levelName.c_str()),s.saved,{}};
                 s.recording=false; s.stage=Stage::Idle; s.analyzed=false;
                 s.status="Macro saved - pause to analyze";
                 Notification::create(s.status,NotificationIcon::Info,5.f)->show();
@@ -494,11 +546,13 @@ public:
         bool activePlayer=player && (player==m_player1 || (m_gameState.m_isDualMode && player==m_player2));
         if(owns(this) && s.replaying() && s.lifecycle.gameplayDeath(syntheticProbe,activePlayer)) {
             if(!s.outcome) {
-                s.reason="Player "+std::string(player==m_player1?"1":"2")+" died at tick "+std::to_string(s.clock.tick());
+                s.reason="Player "+std::string(player==m_player1?"1":"2")+" died at tick "+std::to_string(s.clock.tick())+" (native frame "+std::to_string(inputFrame(this))+")";
+                logReplayEvent(this,"death");
                 log::info("Frame Window Recorder: {}",s.reason);
-                s.outcome=false;
+                if(s.stage==Stage::Baseline || s.stage==Stage::Confirm)invalid("Original macro died: "+s.reason+" - analysis stopped");
+                else s.outcome=false;
             }
-            return;
+            queueOutcome();return;
         }
         // Forward probes and restart callbacks to the game unchanged. They aren't
         // successful trials or failed trials, and must not stop replay at 0%.
@@ -509,12 +563,26 @@ public:
         if(!owns(this)) return;
         servicePending();
     }
+    void pollHealth(float) {
+        if(!owns(this))return;
+        auto now=std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        bool running=s.replaying() && !s.intro && !s.freeze && !s.outcome && !m_isPaused && !s.lifecycle.resetting();
+        if(s.watchdog.poll(s.clock.tick(),now,running))invalid("Replay stalled at tick "+std::to_string(s.clock.tick())+" - analysis stopped without results");
+        servicePending();
+    }
     void servicePending() {
+        updateAnalysisSpeed(s.stage==Stage::Search && !m_isPaused && !s.freeze && !s.intro);
+        if(s.stage==Stage::Aborted && !s.abortPresented){
+            s.abortPresented=true;refreshHud();
+            Notification::create(s.status,NotificationIcon::Error,8.f)->show();
+            retain();geode::queueInMainThread([this]{if(owns(this) && s.stage==Stage::Aborted)openFinishedControls();release();});
+        }
         if(s.ending){
             auto elapsed=std::chrono::duration<float>(std::chrono::steady_clock::now()-s.endingAt).count();
             showcase::menuAudio.volume(std::clamp(1.f-(elapsed-.5f)/2.f,0.f,1.f));
             if(elapsed>=3.f){s.ending=false;showcase::menuAudio.stop();FMODAudioEngine::sharedEngine()->stopMusic(0);if(s.videoPlaying)video.stop();}
         }
+#if FWR_HAS_VIDEO
         if(s.videoStarting && !s.videoArming) {
             auto state=video.state();
             if(state==meter::VideoCapture::State::Error || state==meter::VideoCapture::State::Done) {
@@ -542,13 +610,19 @@ public:
             s.status=video.message();
             Notification::create(error?"Video export failed. Open pause tools.":"MP4 with game audio saved.",error?NotificationIcon::Error:NotificationIcon::Success,6.f)->show();
         }
+#endif
         refreshHud();
-        if(s.outcome && s.replaying() && !s.queued) {
-            s.queued=true; retain();
-            geode::queueInMainThread([this]{ if(owns(this)) consumeOutcome(); release(); });
-        }
+        queueOutcome();
+    }
+    void queueOutcome() {
+        if(!s.outcome || !s.replaying() || s.queued)return;
+        s.queued=true;auto epoch=s.trialEpoch;retain();
+        // Resolve death/completion outside native physics, even when its normal
+        // postUpdate never runs. Stale callbacks cannot affect a newer trial.
+        geode::queueInMainThread([this,epoch]{if(owns(this) && s.trialEpoch==epoch)consumeOutcome();release();});
     }
     void onStop(CCObject*) {
+        updateAnalysisSpeed(false);
         if(s.freeze && !s.videoStarting){showReplayResults(this);return;}
         bool interruptedAnalysis=s.stage==Stage::Baseline || s.stage==Stage::Search || s.stage==Stage::Confirm;
         if(auto card=getChildByID("frame-window-intro"))card->removeFromParentAndCleanup(true);
@@ -562,6 +636,7 @@ public:
         s.search.reset();
         if(interruptedAnalysis){s.windows.clear();s.analyzed=false;}
         resetLevel();
+        if(interruptedAnalysis){s.freeze=true;s.status="Analysis cancelled - no results";refreshHud();openFinishedControls();}
     }
     void beginMeterRecording() {
         s.recording=true;s.freeze=false;s.learning=false;s.outcome.reset();s.stage=Stage::Record;
@@ -571,7 +646,7 @@ public:
     void endMeterRecording() {
         if(s.recording && s.valid && !s.attempt.empty()) {
             s.saved=s.attempt;s.savedTrace.clear();s.finishTick=std::max(s.clock.tick(),s.saved.back().tick);
-            s.macro={static_cast<std::uint32_t>(m_level->m_levelID.value()),s.finishTick,std::string(m_level->m_levelName),s.saved,{}};
+            s.macro={static_cast<std::uint32_t>(m_level->m_levelID.value()),s.finishTick,std::string(m_level->m_levelName.c_str()),s.saved,{}};
             s.presses.clear();for(std::size_t i=0;i<s.saved.size();++i)if(s.saved[i].down)s.presses.push_back(i);
             s.analyzed=false;s.windows.clear();s.recording=false;s.stage=Stage::Idle;s.status="Macro saved in memory";
         } else if(s.replaying() || s.freeze || s.videoStarting) {s.freeze=false;onStop(nullptr);}
@@ -590,6 +665,8 @@ public:
     void startAnalysis() {
         s.recording=false;s.freeze=false;s.stage=Stage::Baseline;s.status="Checking original replay";
         s.analyzed=false;s.windows.clear();s.click=0;s.search.reset();s.plan=s.saved;
+        replayDiagnostic.close();replayDiagnostic.open(std::filesystem::path(Mod::get()->getSaveDir()/"replay-diagnostics.csv"),std::ios::trunc);
+        replayDiagnostic<<"event,physics_tick,native_frame,input_cursor,down,channel,x,y,dual,two_player\n";
         s.learning=s.savedTrace.empty();s.learningTrace.clear();
         if(s.learning) s.finishTick=std::min(MaxTicks-480,std::max(s.macro.finishTick,s.saved.back().tick+240*120));
         std::ofstream f(reportPath("-trials.csv"),std::ios::trunc);f<<"click,offset_frames,completed\n";
@@ -598,6 +675,8 @@ public:
     void startPlayback() {
         s.ending=false;showcase::menuAudio.stop();
         s.recording=false;s.freeze=false;s.learning=false;s.stage=Stage::Playback;
+        replayDiagnostic.close();replayDiagnostic.open(std::filesystem::path(Mod::get()->getSaveDir()/"replay-diagnostics.csv"),std::ios::trunc);
+        replayDiagnostic<<"event,physics_tick,native_frame,input_cursor,down,channel,x,y,dual,two_player\n";
         s.status="Macro playback";s.plan=s.saved;s.playbackCounts={};
         if(s.savedTrace.empty())s.finishTick=std::min(MaxTicks-480,std::max(s.macro.finishTick,s.saved.back().tick+240*120));
         bool intro=s.introEnabled&&!s.videoPlaying;
@@ -606,6 +685,7 @@ public:
         if(intro)showIntro();
     }
     void onQuit() {
+        updateAnalysisSpeed(false);
         if(owns(this)){video.stop();showcase::menuAudio.stop();s.ending=false;s.videoArming=false;}
         if(owns(this) && s.audioPaused){FMODAudioEngine::sharedEngine()->resumeAllAudio();s.audioPaused=false;}
         if(owns(this)) { s.owner=nullptr; s.intro=false; s.freeze=false; }
@@ -646,8 +726,9 @@ class FrameMeterTools : public Popup {
     bool idle() {
         if(m_owner && !usable())return false;
         auto state=video.state();
+        if(active() && s.recording){alert("Stop and save the current recording first.");return false;}
         if(s.replaying() || s.videoStarting || state==meter::VideoCapture::State::Starting || state==meter::VideoCapture::State::Capturing || state==meter::VideoCapture::State::Finalizing) {
-            alert("Stop the current operation and let video finalization finish first.");return false;
+            alert(meter::videoAvailable?"Stop the current operation and let video finalization finish first.":"Stop the current analysis or replay first.");return false;
         }
         return true;
     }
@@ -684,24 +765,35 @@ class FrameMeterTools : public Popup {
         }
         if(s.owner==owner.data() && PlayLayer::get()==owner.data())action(static_cast<OpenFrameMeterLayer*>(owner.data()));
     }
+#if FWR_HAS_VIDEO
     static std::filesystem::path encoder() {return meter::discoverEncoder(Mod::get()->getSavedValue<std::string>("ffmpeg-path",""));}
+#endif
     void info(float) {
         if(!m_info)return;
         auto music=showcase::enabled("menu-music");if(music!=m_musicPreference){m_musicPreference=music;if(music)showcase::menuAudio.start();else showcase::menuAudio.stop();}
         std::string message=active()?s.status:"Open a level to use recording and analysis.";
         if(message=="Off - open Frame Meter in pause")message="Ready. Choose an action.";
         if(video.state()!=meter::VideoCapture::State::Idle)message+=" | "+video.message();
+        if(active() && s.recording)message+=" | "+std::to_string(s.attempt.size())+" inputs";
         if(message.size()>150)message=message.substr(0,147)+"...";
         m_info->setString(message.c_str());m_info->limitLabelWidth(m_layout.contentWidth,.3f,.17f);
         std::string context;
-        if(m_tab==0)context=active()?"Level: "+std::string(m_owner->m_level->m_levelName):"Open a level, then choose Record macro.";
+        if(m_tab==0)context=active()?"Level: "+std::string(m_owner->m_level->m_levelName.c_str()):"Open a level, then choose Record macro.";
         else if(m_tab==1) {
             if(active() && !s.saved.empty())context=std::to_string(s.saved.size())+" inputs loaded / 240 FPS";
             else if(m_staged)context="Staged: "+m_staged->levelName+" / "+std::to_string(m_staged->inputs.size())+" inputs";
             else context="Import a macro here, then open its matching level.";
-        } else if(m_tab==2)context="Create a showcase after analyzing the loaded macro.";
-        else context="Replay/video visuals only. More options in Settings.";
+        } else if(m_tab==2)context=meter::videoAvailable?"Create a showcase after analyzing the loaded macro.":"MP4 recording is disabled on Android. Use Replay macro instead.";
+        else context=meter::videoAvailable?"Replay/video visuals only. More options in Settings.":"Replay visuals. More options in Settings.";
         m_context->setString(context.c_str());m_context->limitLabelWidth(m_layout.contentWidth,.33f,.18f);
+        if(m_actions[0]) {
+            auto state=video.state();bool busy=s.replaying()||s.videoStarting||state==meter::VideoCapture::State::Starting||state==meter::VideoCapture::State::Capturing||state==meter::VideoCapture::State::Finalizing;
+            bool ready=!busy && !(active()&&s.recording);bool loaded=active()&&!s.saved.empty();
+            m_actions[0]->setEnabled(active()&&ready);m_actions[1]->setEnabled(active()&&(s.recording||busy||s.freeze));
+            m_actions[2]->setEnabled(loaded&&ready);m_actions[3]->setEnabled(loaded&&ready);
+            m_actions[4]->setEnabled(ready);m_actions[5]->setEnabled(ready&&(loaded||m_staged.has_value()));
+            m_actions[6]->setEnabled(meter::videoActionEnabled(ready,loaded,s.analyzed));m_actions[7]->setEnabled(meter::encoderActionEnabled(ready));
+        }
         if(m_hudState)m_hudState->setString((active()?s.hudEnabled:Mod::get()->getSettingValue<bool>("show-hud"))?"On":"Off");
         if(m_introState)m_introState->setString((active()?s.introEnabled:Mod::get()->getSettingValue<bool>("show-intro"))?"On":"Off");
     }
@@ -719,14 +811,14 @@ class FrameMeterTools : public Popup {
         if(!idle())return;
         async::spawn(file::pick(file::PickMode::OpenFile,{.filters={{"Supported macros",{"*.gdr2","*.gdr","*.json","*.txt"}},{"GDR2",{"*.gdr2"}},{"GDR1 / Mega Hack JSON",{"*.gdr","*.json"}},{"Plaintext",{"*.txt"}}}}),[self=Ref<FrameMeterTools>(this)](file::PickResult result){
             if(!self->dialogContext())return;
-            if(!result.isOk()){self->alert(result.unwrapErr());return;}
+            if(!result.isOk()){self->alert("The file dialog could not complete. Check permissions and try again.");return;}
             auto selected=result.unwrap();if(!selected)return;
             try {
-                auto m=meter::readMacro(*selected);
+                auto m=meter::readMacro(std::filesystem::path(*selected));
                 if(m.requiresLevelBinding){
                     if(!self->m_owner){self->alert("This format has no level identity. Open the intended level and import it there.");return;}
                     auto level=s.owner->m_level;
-                    m.levelId=static_cast<std::uint32_t>(level->m_levelID.value());m.levelName=level->m_levelName;
+                    m.levelId=static_cast<std::uint32_t>(level->m_levelID.value());m.levelName=level->m_levelName.c_str();
                     geode::createQuickPopup("Attach macro?","This file has no level information. Attach its inputs to <cy>"+m.levelName+"</c>? Timing is kept unchanged. A successful baseline replay is still required.","Cancel","Attach",[self,macro=std::move(m)](FLAlertLayer*,bool yes)mutable{
                         if(!yes||!self->dialogContext()||!self->active())return;
                         macro.requiresLevelBinding=false;
@@ -735,7 +827,7 @@ class FrameMeterTools : public Popup {
                 }
                 if(!self->m_owner){m_staged=std::move(m);self->info(0);return;}
                 auto id=static_cast<std::uint32_t>(s.owner->m_level->m_levelID.value());
-                std::string name=s.owner->m_level->m_levelName;
+                std::string name=s.owner->m_level->m_levelName.c_str();
                 if((m.levelId && id && m.levelId!=id) || ((!m.levelId || !id) && m.levelName!=name))throw std::runtime_error("The macro belongs to a different level. Open its level first.");
                 static_cast<OpenFrameMeterLayer*>(s.owner)->loadMacro(std::move(m));self->info(0);
             }catch(std::exception const& e){self->alert(e.what());}
@@ -746,12 +838,18 @@ class FrameMeterTools : public Popup {
         std::optional<meter::Macro> macro=m_staged;
         if(active() && !s.saved.empty()){macro=s.macro;macro->inputs=s.saved;}
         if(!macro || macro->inputs.empty()){alert("Import or record a macro before exporting.");return;}
-        async::spawn(file::pick(file::PickMode::SaveFile,{.defaultPath=Mod::get()->getSaveDir()/"macro.gdr2",.filters={{"GDR2",{"*.gdr2"}},{"GDR1 MessagePack",{"*.gdr"}},{"GDR1 JSON",{"*.gdr.json"}},{"Plaintext (inputs only)",{"*.txt"}}}}),[self=Ref<FrameMeterTools>(this),macro=std::move(*macro)](file::PickResult result){
+        async::spawn(file::pick(file::PickMode::SaveFile,{.defaultPath=Mod::get()->getSaveDir()/(meter::exportStem(macro->levelName)+".gdr2"),.filters={{"GDR2",{"*.gdr2"}},{"GDR1 MessagePack",{"*.gdr"}},{"GDR1 JSON",{"*.gdr.json"}},{"Plaintext (inputs only)",{"*.txt"}}}}),[self=Ref<FrameMeterTools>(this),macro=std::move(*macro)](file::PickResult result){
             if(!self->dialogContext())return;
-            if(!result.isOk()){self->alert(result.unwrapErr());return;}
-            auto path=result.unwrap();if(!path)return;
+            if(!result.isOk()){self->alert("The file dialog could not complete. Check permissions and try again.");return;}
+            auto picked=result.unwrap();if(!picked)return;std::optional<std::filesystem::path> path{std::filesystem::path(*picked)};
             try {
-                if(path->extension().empty()){*path+=".gdr2";if(std::filesystem::exists(*path))throw std::runtime_error("That .gdr2 already exists. Select it explicitly to confirm replacement.");}
+                if(path->extension().empty()){
+#if defined(__ANDROID__)
+                    throw std::runtime_error("Use a .gdr2, .gdr, .json or .txt filename in the Android file picker.");
+#else
+                    *path+=".gdr2";if(std::filesystem::exists(*path))throw std::runtime_error("That .gdr2 already exists. Select it explicitly to confirm replacement.");
+#endif
+                }
                 auto ext=path->extension().string();std::transform(ext.begin(),ext.end(),ext.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
                 if(ext!=".gdr" && ext!=".json" && ext!=".gdr2" && ext!=".txt")throw std::runtime_error("Choose a .gdr2, .gdr, .json or .txt filename.");
                 meter::writeMacro(*path,macro);
@@ -759,12 +857,13 @@ class FrameMeterTools : public Popup {
             }catch(std::exception const& e){self->alert(e.what());}
         });
     }
+#if FWR_HAS_VIDEO
     void chooseEncoder(CCObject*) {
         if(!idle())return;
         async::spawn(file::pick(file::PickMode::OpenFile,{.filters={{"FFmpeg executable",{"*.exe"}}}}),[self=Ref<FrameMeterTools>(this)](file::PickResult result){
             if(!self->dialogContext())return;
-            if(!result.isOk()){self->alert(result.unwrapErr());return;}
-            if(auto path=result.unwrap()){Mod::get()->setSavedValue<std::string>("ffmpeg-path",path->string());self->alert("Encoder selected. Use Create Video after analyzing a macro.");}
+            if(!result.isOk()){self->alert("The file dialog could not complete. Check permissions and try again.");return;}
+            if(auto path=result.unwrap()){Mod::get()->setSavedValue<std::string>("ffmpeg-path",std::filesystem::path(*path).string());self->alert("Encoder selected. Use Create Video after analyzing a macro.");}
         });
     }
     void createVideo(CCObject*) {
@@ -772,16 +871,17 @@ class FrameMeterTools : public Popup {
         if(!s.analyzed){alert("Analyze this macro successfully before creating a video with click-window counts.");return;}
         auto ffmpeg=encoder();
         if(ffmpeg.empty()){alert("FFmpeg was not found in PATH or standard portable locations. Install FFmpeg or select an optional encoder override.");return;}
-        async::spawn(file::pick(file::PickMode::SaveFile,{.defaultPath=Mod::get()->getSaveDir()/"frame-window-video.mp4",.filters={{"MP4 with game audio",{"*.mp4"}}}}),[self=Ref<FrameMeterTools>(this),ffmpeg](file::PickResult result){
+        async::spawn(file::pick(file::PickMode::SaveFile,{.defaultPath=Mod::get()->getSaveDir()/(meter::exportStem(s.macro.levelName)+".mp4"),.filters={{"MP4 with game audio",{"*.mp4"}}}}),[self=Ref<FrameMeterTools>(this),ffmpeg](file::PickResult result){
             if(!self->getParent() || !self->usable())return;
-            if(!result.isOk()){self->alert(result.unwrapErr());return;}
-            auto path=result.unwrap();if(!path)return;
+            if(!result.isOk()){self->alert("The file dialog could not complete. Check permissions and try again.");return;}
+            auto picked=result.unwrap();if(!picked)return;std::optional<std::filesystem::path> path{std::filesystem::path(*picked)};
             try {
                 if(path->extension().empty()){*path+=".mp4";if(std::filesystem::exists(*path))throw std::runtime_error("That MP4 exists. Select it explicitly to confirm replacement.");}
-                if(path->extension()!=".mp4")throw std::runtime_error("Choose an .mp4 filename.");
+                auto extension=path->extension().string();std::transform(extension.begin(),extension.end(),extension.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
+                if(extension!=".mp4")throw std::runtime_error("Choose an .mp4 filename.");
                 HWND window=GetActiveWindow();DWORD pid=0;GetWindowThreadProcessId(window,&pid);
                 if(pid!=GetCurrentProcessId())throw std::runtime_error("Focus the Geometry Dash window and try again.");
-                auto work=Mod::get()->getSaveDir()/("video-work-"+std::to_string(GetTickCount64()));
+                std::filesystem::path work=Mod::get()->getSaveDir()/("video-work-"+std::to_string(GetTickCount64()));
                 self->resumeWith([window,ffmpeg,output=*path,work](auto p){
                     s.freeze=true;s.recording=false;
                     try {
@@ -805,6 +905,10 @@ class FrameMeterTools : public Popup {
             }catch(std::exception const& e){self->alert(e.what());}
         });
     }
+#else
+    void chooseEncoder(CCObject*) {alert("Video and encoder selection are unavailable on Android.");}
+    void createVideo(CCObject*) {alert("Video recording is unavailable on Android. Analyze and replay the macro instead.");}
+#endif
     void closeTools(CCObject*){onClose(nullptr);}
     void selectTab(int tab) {
         Mod::get()->setSavedValue<int>("tools-tab",tab);
@@ -855,11 +959,11 @@ class FrameMeterTools : public Popup {
         for(int i=0;i<5;++i)box(backdrop,i*w/5,h-2,w/5+1,2,rgba(spectrum[i]));
         auto mark=stopwatch(30);mark->setPosition({14,h-45});m_mainLayer->addChild(mark,2);
         text("FRAME WINDOW RECORDER",54,h-25,.51f,{245,247,255},w-170,"bigFont.fnt");
-        text("Macro recording and frame-window showcases",54,h-48,.32f,{150,164,193},w-100);
+        text(meter::videoAvailable?"GD 2.2091 | Windows":"GD 2.2091 | Android",54,h-48,.32f,{150,164,193},w-100);
         box(backdrop,w-107,h-35,50,21,rgba(Violet,.2f),.5f,rgba(Violet,.45f));
-        auto badge=text("v1",w-101,h-24,.29f,{203,176,255},40,"bigFont.fnt");
+        auto badge=text("v1.1",w-101,h-24,.29f,{203,176,255},40,"bigFont.fnt");
         auto close=CCMenuItemSpriteExtra::create(closeIcon(28),this,menu_selector(FrameMeterTools::closeTools));
-        close->setPosition({w-24,h-24});close->m_scaleMultiplier=1.06f;m_buttonMenu->addChild(close);
+        close->setPosition({w-24,h-24});close->m_scaleMultiplier=1.04f;m_buttonMenu->addChild(close);
         text("WORKSPACE",14,m_layout.headerBottom-14,.28f,{106,121,152},m_layout.sidebar-24);
         constexpr char const* tabs[]={"Studio","Macro files","Showcase","Display"};
         SEL_MenuHandler callbacks[]={menu_selector(FrameMeterTools::tabStudio),menu_selector(FrameMeterTools::tabMacros),menu_selector(FrameMeterTools::tabShowcase),menu_selector(FrameMeterTools::tabDisplay)};
@@ -869,7 +973,7 @@ class FrameMeterTools : public Popup {
             auto draw=CCDrawNode::create();v->addChild(draw);m_tabBackgrounds[i]=draw;
             auto label=CCLabelBMFont::create(tabs[i],"chatFont.fnt");label->setAnchorPoint({0,.5f});
             label->setPosition({12,14});label->limitLabelWidth(m_layout.sidebar-44,.55f,.3f);v->addChild(label);m_tabLabels[i]=label;
-            auto item=CCMenuItemSpriteExtra::create(v,this,callbacks[i]);item->m_scaleMultiplier=1.015f;
+            auto item=CCMenuItemSpriteExtra::create(v,this,callbacks[i]);item->m_scaleMultiplier=1.04f;
             item->setPosition({m_layout.sidebar/2,m_layout.headerBottom-42-i*step});m_buttonMenu->addChild(item);
         }
         text("PlutoGDTF",14,h<280?14.f:20.f,.31f,{127,140,169},m_layout.sidebar-24);
@@ -890,7 +994,8 @@ class FrameMeterTools : public Popup {
         }};
         for(int i=0;i<10;++i) {
             int local=i<4?i:i<6?i-4:i<8?i-6:i-8;
-            bool enabled=active() || i==4 || i==5 || i==7 || i==8 || i==9;
+            bool platformDisabled=!meter::videoAvailable && (i==6 || i==7);
+            bool enabled=!platformDisabled && (active() || i==4 || i==5 || i==7 || i==8 || i==9);
             auto v=CCNode::create();v->setContentSize({m_layout.cardWidth,m_layout.cardHeight});
             auto d=CCDrawNode::create();v->addChild(d);
             box(d,0,0,m_layout.cardWidth,m_layout.cardHeight,{.065f,.078f,.13f,1},.7f,{.14f,.17f,.25f,1});
@@ -902,11 +1007,11 @@ class FrameMeterTools : public Popup {
             auto label=CCLabelBMFont::create(actions[i].caption,"bigFont.fnt");label->setAnchorPoint({0,.5f});
             label->setPosition({tx,m_layout.cardHeight-17});label->limitLabelWidth(tw,.36f,.16f);
             label->setColor(enabled?ccColor3B{238,242,255}:ccColor3B{114,125,148});v->addChild(label);
-            auto hint=CCLabelBMFont::create(enabled?actions[i].hint:"Open a level","chatFont.fnt");hint->setAnchorPoint({0,.5f});
+            auto hint=CCLabelBMFont::create(platformDisabled?"Unavailable on Android":enabled?actions[i].hint:"Open a level","chatFont.fnt");hint->setAnchorPoint({0,.5f});
             hint->setPosition({10,12});hint->setColor({137,152,183});hint->limitLabelWidth(m_layout.cardWidth-20,.32f,.18f);v->addChild(hint);
             if(i==8)m_hudState=hint;if(i==9)m_introState=hint;
             auto button=CCMenuItemSpriteExtra::create(v,this,actions[i].callback);button->setEnabled(enabled);
-            button->m_scaleMultiplier=1.025f;
+            button->m_scaleMultiplier=1.04f;
             button->setPosition({m_layout.cardX(local%2)+m_layout.cardWidth/2,m_layout.cardY(local/2)+m_layout.cardHeight/2});
             m_buttonMenu->addChild(button);m_actions[i]=button;
         }
@@ -927,7 +1032,7 @@ public:
             if(!ret->m_owner && !s.saved.empty()){m_staged=s.macro;m_staged->inputs=s.saved;}
             if(ret->m_owner && m_staged && s.saved.empty() && !s.recording && !s.replaying()) {
                 auto id=static_cast<std::uint32_t>(ret->m_owner->m_level->m_levelID.value());
-                std::string name=ret->m_owner->m_level->m_levelName;
+                std::string name=ret->m_owner->m_level->m_levelName.c_str();
                 bool match=m_staged->levelId&&id ? m_staged->levelId==id : m_staged->levelName==name;
                 if(match){static_cast<OpenFrameMeterLayer*>(ret->m_owner)->loadMacro(std::move(*m_staged));m_staged.reset();}
             }
@@ -995,3 +1100,6 @@ class $modify(FrameWindowRecorderComplete, EndLevelLayer) {
     }
     void openRecorder(CCObject*){if(auto popup=FrameMeterTools::create(nullptr,this))popup->show();}
 };
+
+
+
